@@ -2,15 +2,21 @@
 //////////////////////////////////////////////////////////////////////////////////
 // Company: Tel Aviv University   Engineer: Kasem & Laian
 // Module:  Text_Renderer   Project: FPGA 7 - Snake
-// Purpose: Per-pixel text overlay with THREE scales from ONE font ROM:
-//            - small  8x8   labels, options, numbers, credits
-//            - big   16x16  (2x) menu buttons START / SETTINGS + their cursor
-//            - title 32x32  (4x) "SNAKE" on the menu, "GAME OVER" on game over
-//          Scaling costs nothing: each layer just divides the pixel coordinates
-//          by a different power of two before the ROM lookup.
+// Purpose: Per-pixel text overlay in three sizes (8/16/32 px) from one font.
+//
+//  TIMING (v2): now internally a 2-STAGE PIPELINE.
+//    stage A (comb->reg): which character (if any) covers this pixel, per layer
+//                         - the label comparator chains
+//    stage B (comb out):  font ROM lookup + column-bit select
+//  Each stage fits comfortably in 10 ns; the single-cycle version chained both.
+//  Latency: 1 clock. The compositor feeds coordinates one stage early and
+//  samples text_on one stage later, so text stays perfectly aligned with the
+//  playfield - both ride the same total delay.
 //////////////////////////////////////////////////////////////////////////////////
  
 module Text_Renderer (
+    input  wire        clk,
+    input  wire        rstn,
     input  wire [10:0] XCoord,
     input  wire [10:0] YCoord,
     input  wire [2:0]  screen,       // MENU0 MODE1 SETTINGS2 PLAY3 OVER4 PAUSE5
@@ -23,17 +29,15 @@ module Text_Renderer (
     input  wire [15:0] record,
     output wire        text_on
 );
-    // small 8x8 grid
+    // character grids at the three scales (pure bit-slicing)
     wire [7:0] tcol = XCoord[10:3];
     wire [7:0] trow = YCoord[10:3];
     wire [2:0] px   = XCoord[2:0];
     wire [2:0] py   = YCoord[2:0];
-    // big 16x16 grid (2x)
     wire [7:0] bcol = XCoord[10:4];
     wire [7:0] brow = YCoord[10:4];
     wire [2:0] bpx  = XCoord[3:1];
     wire [2:0] bpy  = YCoord[3:1];
-    // title 32x32 grid (4x): 800/32 = 25 cols, 600/32 = 18 rows
     wire [7:0] qcol = {2'd0, XCoord[10:5]};
     wire [7:0] qrow = {2'd0, YCoord[10:5]};
     wire [2:0] qpx  = XCoord[4:2];
@@ -73,7 +77,7 @@ module Text_Renderer (
  
     wire new_rec = (score == record) && (score != 16'd0);
  
-    // ------------------------- small text layer -------------------------
+    // -------------------- stage A (combinational): pick characters ----------
     reg [7:0] ch;
     always @(*) begin
         ch = 8'd0;
@@ -127,9 +131,6 @@ module Text_Renderer (
         endcase
     end
  
-    // ------------------- big (2x) layer: menu buttons -------------------
-    // Button boxes in the compositor sit at x 320..479; START row y 160..175
-    // (brow 10), SETTINGS row y 208..223 (brow 13). Text centred in the boxes.
     reg [7:0] ch2;
     always @(*) begin
         ch2 = 8'd0;
@@ -141,9 +142,6 @@ module Text_Renderer (
         end
     end
  
-    // ------------------- title (4x) layer -------------------
-    // MENU: "SNAKE"   qrow 2 -> y 64..95   qcol 10..14 (centred on 25 cols)
-    // OVER: "GAME OVER" qrow 3 -> y 96..127 qcol 8..16
     reg [7:0] ch3;
     always @(*) begin
         ch3 = 8'd0;
@@ -159,12 +157,28 @@ module Text_Renderer (
         endcase
     end
  
-    wire [7:0] fb_s, fb_b, fb_q;
-    Char_ROM u_font  (.ascii(ch),  .row(py),  .bits(fb_s));
-    Char_ROM u_fontB (.ascii(ch2), .row(bpy), .bits(fb_b));
-    Char_ROM u_fontQ (.ascii(ch3), .row(qpy), .bits(fb_q));
+    // -------------------- stage A registers --------------------
+    reg [7:0] ch_r, ch2_r, ch3_r;
+    reg [2:0] px_r, py_r, bpx_r, bpy_r, qpx_r, qpy_r;
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            ch_r<=0; ch2_r<=0; ch3_r<=0;
+            px_r<=0; py_r<=0; bpx_r<=0; bpy_r<=0; qpx_r<=0; qpy_r<=0;
+        end else begin
+            ch_r  <= ch;   ch2_r <= ch2;  ch3_r <= ch3;
+            px_r  <= px;   py_r  <= py;
+            bpx_r <= bpx;  bpy_r <= bpy;
+            qpx_r <= qpx;  qpy_r <= qpy;
+        end
+    end
  
-    assign text_on = ((ch  != 8'd0) && fb_s[7 - px])
-                   | ((ch2 != 8'd0) && fb_b[7 - bpx])
-                   | ((ch3 != 8'd0) && fb_q[7 - qpx]);
+    // -------------------- stage B (combinational): ROM + bit select ---------
+    wire [7:0] fb_s, fb_b, fb_q;
+    Char_ROM u_font  (.ascii(ch_r),  .row(py_r),  .bits(fb_s));
+    Char_ROM u_fontB (.ascii(ch2_r), .row(bpy_r), .bits(fb_b));
+    Char_ROM u_fontQ (.ascii(ch3_r), .row(qpy_r), .bits(fb_q));
+ 
+    assign text_on = ((ch_r  != 8'd0) && fb_s[7 - px_r])
+                   | ((ch2_r != 8'd0) && fb_b[7 - bpx_r])
+                   | ((ch3_r != 8'd0) && fb_q[7 - qpx_r]);
 endmodule
