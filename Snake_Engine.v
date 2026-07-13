@@ -1,21 +1,21 @@
-
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Company: Tel Aviv University   Engineer: Kasem & Laian
 // Module:  Snake_Engine   Project: FPGA 7 - Snake
 // Purpose: Core game logic: circular body FIFO + 1-bit-per-cell occupancy grid.
+//          Move = push head, pop tail; eat/hatch = push head, keep tail.
 //
-//  IMPORTANT DESIGN RULE: the body FIFO is a memory with ONE write port, so at
-//  most ONE body[] entry may be written per clock. Because of that, the snake
-//  STARTS AS A SINGLE CELL and grows to INIT_LEN over the first ticks (the tail
-//  is simply not popped while length < INIT_LEN). Initialising several FIFO
-//  entries in one clock is impossible in hardware and was the cause of "ghost"
-//  segments: uninitialised tail entries cleared the wrong cells.
+//  TIMING PIPELINE: the expensive lookups (constant multiply, the 1200:1 grid
+//  mux, the 256:1 FIFO read) are PRE-COMPUTED into registers every clock.
+//  This is safe because everything they depend on (head, dir, occ, food, tail)
+//  only changes on move_tick / new_game, and the next tick is millions of
+//  cycles away - a value registered 1-2 cycles "late" is always settled and
+//  correct at the moment the tick consumes it. This splits the former long
+//  combinational cone across clock cycles and is what lets the design meet
+//  100 MHz setup timing.
 //
-//  Each move_tick: compute next head (wrap-around when enabled), test collision,
-//  test eating, push head, then grow (eat / initial growth) or pop the tail.
-//  Drives the swallow bulge: the eaten cell is drawn as a lump until the tail
-//  slides past it.
+//  One-write-port rule: at most ONE body[] write per clock (seed on new_game,
+//  or head push on a tick). The snake hatches from 1 cell to INIT_LEN.
 //////////////////////////////////////////////////////////////////////////////////
  
 module Snake_Engine #(
@@ -50,7 +50,7 @@ module Snake_Engine #(
     reg [PTR_BITS-1:0] head_ptr, tail_ptr;
     reg [PTR_BITS:0]   length;
  
-    // ---- Next head, with wrap-around across the interior ----
+    // ---- Next head (combinational - a cheap 4-way mux) ----
     reg [5:0] nxt_col; reg [4:0] nxt_row;
     always @(*) begin
         nxt_col = head_col; nxt_row = head_row;
@@ -61,29 +61,50 @@ module Snake_Engine #(
             DIR_RIGHT: nxt_col = (wrap_en && head_col == GRID_W-6'd2) ? 6'd1        : head_col + 6'd1;
         endcase
     end
-    wire [10:0] nxt_idx = nxt_row*GRID_W + nxt_col;
  
-    // ---- Current tail cell ----
-    wire [10:0] tail_entry = body[tail_ptr];
-    wire [5:0]  tail_col   = tail_entry[10:5];
-    wire [4:0]  tail_row   = tail_entry[4:0];
-    wire [10:0] tail_idx   = tail_row*GRID_W + tail_col;
+    wire growing = (length < INIT_LEN);   // initial hatch phase
  
-    wire eating    = (nxt_col==food_col) && (nxt_row==food_row);
-    wire growing   = (length < INIT_LEN);            // initial growth phase
-    wire onto_tail = (nxt_col==tail_col) && (nxt_row==tail_row) && !growing;
+    // ---- TIMING PIPELINE: heavy lookups pre-registered every clock ----
+    // Stage A registers, then stage B registers read from stage-A addresses,
+    // so no single cycle ever contains multiply + big mux + decision logic.
+    reg [10:0] nxt_idx_r;     // A: where the head is going (index)
+    reg        occ_next_r;    // B: grid bit there   (1200:1 mux, registered addr)
+    reg        eating_r;      // A: next cell is the apple
+    reg [10:0] tail_cell_r;   // A: body[tail_ptr]   (256:1 FIFO read)
+    reg [10:0] tail_idx_r;    // B: tail cell as grid index
+    reg        onto_tail_r;   // B: head is stepping onto the tail cell
+ 
+    wire [5:0] tail_col = tail_cell_r[10:5];
+    wire [4:0] tail_row = tail_cell_r[4:0];
+ 
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            nxt_idx_r   <= CY*GRID_W + CX;
+            occ_next_r  <= 1'b0;
+            eating_r    <= 1'b0;
+            tail_cell_r <= (CX << 5) | CY;
+            tail_idx_r  <= CY*GRID_W + CX;
+            onto_tail_r <= 1'b0;
+        end else begin
+            nxt_idx_r   <= nxt_row * GRID_W + nxt_col;
+            occ_next_r  <= occ[nxt_idx_r];
+            eating_r    <= (nxt_col == food_col) && (nxt_row == food_row);
+            tail_cell_r <= body[tail_ptr];
+            tail_idx_r  <= tail_row * GRID_W + tail_col;
+            onto_tail_r <= (nxt_col == tail_col) && (nxt_row == tail_row) && !growing;
+        end
+    end
  
     wire will_collide;
     Collision_Detect #(.GRID_W(GRID_W), .GRID_H(GRID_H)) u_col (
-        .nxt_col(nxt_col), .nxt_row(nxt_row), .occ_next(occ[nxt_idx]),
-        .onto_tail(onto_tail), .eating(eating), .wrap_en(wrap_en),
+        .nxt_col(nxt_col), .nxt_row(nxt_row), .occ_next(occ_next_r),
+        .onto_tail(onto_tail_r), .eating(eating_r), .wrap_en(wrap_en),
         .collision(will_collide));
  
     always @(posedge clk or negedge rstn) begin
         if (!rstn) begin
-            // NOTE: body[] is deliberately NOT touched here (memories should not
-            // be written on async reset). A game can only start via new_game,
-            // which seeds body[0] below, so the FIFO is always valid in play.
+            // body[] deliberately untouched (memories aren't written on async
+            // reset). PLAY is only entered via new_game, which seeds body[0].
             occ       <= {TOTAL{1'b0}};
             head_ptr  <= {PTR_BITS{1'b0}};
             tail_ptr  <= {PTR_BITS{1'b0}};
@@ -92,10 +113,9 @@ module Snake_Engine #(
             collision <= 1'b0; ate_food <= 1'b0; score_inc <= 1'b0;
             bulge_active <= 1'b0; bulge_col <= 0; bulge_row <= 0;
         end else if (new_game) begin
-            // Seed a 1-cell snake at the centre (ONE body write = legal).
             occ                  <= {TOTAL{1'b0}};
             occ[CY*GRID_W + CX]  <= 1'b1;
-            body[0]              <= (CX << 5) | CY;   // {col,row}
+            body[0]              <= (CX << 5) | CY;   // ONE seed write
             head_ptr  <= 1;  tail_ptr <= 0;  length <= 1;
             head_col  <= CX;  head_row <= CY;
             collision <= 1'b0; ate_food <= 1'b0; score_inc <= 1'b0;
@@ -110,13 +130,12 @@ module Snake_Engine #(
                 end else begin
                     // push new head (the ONLY body write in normal play)
                     body[head_ptr] <= {nxt_col, nxt_row};
-                    occ[nxt_idx]   <= 1'b1;
+                    occ[nxt_idx_r] <= 1'b1;      // pre-registered index
                     head_ptr       <= head_ptr + 1'b1;
                     head_col       <= nxt_col;
                     head_row       <= nxt_row;
  
-                    if (eating && (length < MAX_LEN-1)) begin
-                        // grow by eating: keep the tail, score, start the bulge
+                    if (eating_r && (length < MAX_LEN-1)) begin
                         length       <= length + 1'b1;
                         ate_food     <= 1'b1;
                         score_inc    <= 1'b1;
@@ -124,11 +143,11 @@ module Snake_Engine #(
                         bulge_col    <= nxt_col;
                         bulge_row    <= nxt_row;
                     end else if (growing) begin
-                        // initial growth: 1 -> INIT_LEN cells, no score
-                        length <= length + 1'b1;
+                        length <= length + 1'b1;    // hatch: keep tail, no score
                     end else begin
-                        // normal move: pop the tail
-                        if (tail_idx != nxt_idx) occ[tail_idx] <= 1'b0;
+                        // normal move: pop the tail (guard: don't erase the
+                        // head if it landed exactly on the vacated tail cell)
+                        if (tail_idx_r != nxt_idx_r) occ[tail_idx_r] <= 1'b0;
                         tail_ptr <= tail_ptr + 1'b1;
                         if (bulge_active && (tail_col==bulge_col) && (tail_row==bulge_row))
                             bulge_active <= 1'b0;
