@@ -1,4 +1,3 @@
-
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Company: Tel Aviv University   Engineer: Kasem & Laian
@@ -63,7 +62,11 @@ module Screen_FSM (
  
                 S_PLAY: begin
                     run <= 1'b1;
-                    if (collision) begin
+                    // collision is a LATCHED level from the previous game until
+                    // the engine processes new_game (one cycle after we fire it).
+                    // Without the !new_game guard, entering PLAY sees the stale
+                    // collision=1 and bounces straight back to GAME OVER.
+                    if (collision && !new_game) begin
                         screen  <= S_OVER;
                         run     <= 1'b0;
                         over_ev <= 1'b1;
